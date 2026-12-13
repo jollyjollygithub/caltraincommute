@@ -3,12 +3,15 @@
 #
 # Reads AppInfo.version from CaltrainUpcoming/Schedule.swift, increments the patch
 # component (0.5 -> 0.5.1 -> 0.5.2 ...), writes it back, and stages the change so
-# the bump lands in the commit being made. Enabled per-clone with:
+# the bump lands in the commit being made. The Xcode project's MARKETING_VERSION
+# (what the system reports as the app's version) is set to the same value, so the
+# two can't drift apart. Enabled per-clone with:
 #     git config core.hooksPath .githooks
 # Skip a single commit with `git commit --no-verify` if you need to.
 set -e
 
 FILE="CaltrainUpcoming/Schedule.swift"
+PROJECT="CaltrainUpcoming.xcodeproj/project.pbxproj"
 [ -f "$FILE" ] || exit 0
 
 current=$(sed -n 's/.*static let version = "\([0-9][0-9.]*\)".*/\1/p' "$FILE" | head -1)
@@ -26,3 +29,9 @@ new="$major.$minor.$patch"
 esc=$(printf '%s' "$current" | sed 's/\./\\./g')
 sed -i '' "s/static let version = \"$esc\"/static let version = \"$new\"/" "$FILE"
 git add "$FILE"
+
+# Every build configuration has its own MARKETING_VERSION line; set them all.
+if [ -f "$PROJECT" ]; then
+    sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $new;/" "$PROJECT"
+    git add "$PROJECT"
+fi
