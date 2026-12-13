@@ -6,91 +6,166 @@ import Combine   // provides Timer.publish (the 30-second ticker below)
 // screen should look like *given the current state*, and when state changes
 // SwiftUI re-runs `body` and diffs the result against what's on screen. Views
 // are structs (cheap value types) created and thrown away constantly.
+// Which timetable to search from, and whether to depart "now" or at a set time.
+// `String` raw values let it round-trip through JSON (Commute is Codable) and
+// drive SwiftUI pickers. Promoted to the top level (it used to be nested in
+// ContentView) so the Commute model below can store it.
+enum DepartMode: String, Codable { case now, at }
+
+// MARK: - Commute (one tab)
+
+/// One saved search — i.e. one tab. Everything that makes a commute distinct
+/// (name, route, look-ahead window, departure mode/time) lives here and is
+/// persisted. The weekday/weekend "service" is deliberately NOT per-tab: it
+/// tracks the day you're planning for, not the route, so it's shared across tabs
+/// and lives on ContentView.
+struct Commute: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var origin: String
+    var dest: String
+    var window: Double
+    var departMode: DepartMode
+    var pickedMinutes: Int
+
+    /// The app's original single-commute defaults, for a brand-new install.
+    static let fallback = Commute(name: "Commute", origin: "Blossom Hill",
+                                  dest: "Sunnyvale", window: 45,
+                                  departMode: .now, pickedMinutes: 8 * 60)
+}
+
+// MARK: - Commute store (the list of tabs, persisted)
+
+/// Owns the tabs and which one is selected, persisting both to UserDefaults.
+/// `@Published` re-renders observers on change; the `didSet` hooks save. It's a
+/// reference type (class) because it's a single shared source of truth, like
+/// ScheduleStore.
+final class CommuteStore: ObservableObject {
+    @Published var commutes: [Commute] { didSet { save() } }
+    @Published var selectedID: UUID {
+        didSet { UserDefaults.standard.set(selectedID.uuidString, forKey: Self.selectionKey) }
+    }
+
+    private static let listKey = "commutes.v1"
+    private static let selectionKey = "commutes.selectedID"
+
+    // Compute both into locals first: Swift forbids touching `self` (e.g. reading
+    // `commutes`) until every stored property is initialized. `didSet` also does
+    // not fire during init, so no redundant save happens here.
+    init() {
+        let defaults = UserDefaults.standard
+        let loaded: [Commute]
+        if let data = defaults.data(forKey: Self.listKey),
+           let saved = try? JSONDecoder().decode([Commute].self, from: data),
+           !saved.isEmpty {
+            loaded = saved
+        } else {
+            loaded = [Self.seedFirstTab(defaults)]
+        }
+        let selection: UUID
+        if let raw = defaults.string(forKey: Self.selectionKey),
+           let id = UUID(uuidString: raw),
+           loaded.contains(where: { $0.id == id }) {
+            selection = id
+        } else {
+            selection = loaded[0].id
+        }
+        self.commutes = loaded
+        self.selectedID = selection
+    }
+
+    /// The first tab carries over the user's previous single-commute settings
+    /// (the old `@AppStorage` keys) so nothing is lost on upgrade; a fresh
+    /// install falls back to the app defaults. Each field falls back on its own:
+    /// `@AppStorage` only wrote a key once the rider changed that setting, so any
+    /// one of them can be missing while the others hold real choices.
+    private static func seedFirstTab(_ d: UserDefaults) -> Commute {
+        Commute(
+            name: "Commute",
+            origin: d.string(forKey: "originStation") ?? Commute.fallback.origin,
+            dest:   d.string(forKey: "destStation")   ?? Commute.fallback.dest,
+            window: d.object(forKey: "lookAheadMinutes") as? Double ?? Commute.fallback.window,
+            departMode: DepartMode(rawValue: d.string(forKey: "departMode") ?? "now") ?? .now,
+            pickedMinutes: d.object(forKey: "pickedMinutes") as? Int ?? Commute.fallback.pickedMinutes
+        )
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(commutes) {
+            UserDefaults.standard.set(data, forKey: Self.listKey)
+        }
+    }
+
+    var selectedIndex: Int { commutes.firstIndex { $0.id == selectedID } ?? 0 }
+
+    /// Add a tab that copies the current one and selects it — handy for the
+    /// morning/evening case: duplicate, rename, then hit the swap button.
+    func addTab(named name: String) {
+        var copy = commutes[selectedIndex]
+        copy.id = UUID()
+        copy.name = name
+        commutes.append(copy)
+        selectedID = copy.id
+    }
+
+    func rename(_ id: UUID, to name: String) {
+        guard let i = commutes.firstIndex(where: { $0.id == id }) else { return }
+        commutes[i].name = name
+    }
+
+    /// Remove a tab, keeping at least one. If the removed tab was selected, move
+    /// selection to a neighbour.
+    func delete(_ id: UUID) {
+        guard commutes.count > 1, let i = commutes.firstIndex(where: { $0.id == id }) else { return }
+        let wasSelected = commutes[i].id == selectedID
+        commutes.remove(at: i)
+        if wasSelected { selectedID = commutes[min(i, commutes.count - 1)].id }
+    }
+}
+
+// MARK: - Root view (tab bar + the selected commute)
+
 struct ContentView: View {
     // `@EnvironmentObject` pulls a shared object that an ancestor injected via
-    // `.environmentObject(...)` (see CaltrainUpcomingApp). No need to pass it
-    // through every initializer — it's looked up from the environment.
+    // `.environmentObject(...)` (see CaltrainUpcomingApp).
     @EnvironmentObject var store: ScheduleStore
+    // `@StateObject` creates and owns the tab store for the life of the view.
+    @StateObject private var tabs = CommuteStore()
 
-    // persisted across launches
-    // `@AppStorage("key")` is a property wrapper backed by UserDefaults (a tiny
-    // built-in key/value store, like a registry/plist). Reading gives the saved
-    // value; assigning persists it automatically AND re-renders the view. The
-    // string is the storage key; the right-hand side is the default if unset.
-    @AppStorage("originStation") private var origin = "Blossom Hill"
-    @AppStorage("destStation")   private var dest   = "Sunnyvale"
-    @AppStorage("lookAheadMinutes") private var window: Double = 45
-
-    // `@State` is view-local mutable state owned by SwiftUI. When you assign to
-    // it, SwiftUI re-renders. Use it for transient UI state (not persisted).
-    // `picking` is an Optional enum: nil = no sheet shown, non-nil = which field.
+    // Shared across all tabs: the live clock and the weekday/weekend day.
     @State private var nowMin = TimeFmt.nowMinutes()
-    @State private var picking: StationField?
-
-    // departure time: search from "now" or from a saved time-of-day
-    @AppStorage("departMode") private var departMode: DepartMode = .now
-    @AppStorage("pickedMinutes") private var pickedMinutes = 8 * 60
-
-    // which timetable to search. Not persisted: on launch it should follow
-    // today's date rather than whatever the rider last browsed, so the default
-    // is computed here and only overridden for the current session.
     @State private var service = ServiceDay.forDate(Date())
     // Whether the rider has overridden the service day this session. Until they do,
     // the default keeps following the calendar — so an app left open across
     // midnight into the weekend switches instead of showing stale weekday service.
     @State private var userChoseService = false
 
+    // Tab naming: a text-field alert handles both "add" and "rename".
+    @State private var showNameAlert = false
+    @State private var nameMode: NameMode = .add
+    @State private var draftName = ""
+    private enum NameMode: Equatable { case add; case rename(UUID) }
+
     // refresh the relative times every 30s
-    // A Combine publisher that fires every 30s on the main thread. `.autoconnect()`
-    // starts it automatically. We subscribe to it with `.onReceive` in `body`.
     private let ticker = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
 
-    // Computed property returning a fresh finder each access. Cheap because
-    // TripFinder is a small struct that just holds a reference to the store.
-    private var finder: TripFinder { TripFinder(store: store) }
-    /// minute-of-day the search starts from
-    private var baseMin: Int {
-        departMode == .now ? nowMin : pickedMinutes
-    }
-    /// bridges the stored minutes-of-day to the DatePicker's Date binding
-    // A `Binding<Date>` is a two-way reference: a getter + setter pair that lets
-    // a child control (DatePicker) read and write our state. Here we synthesize
-    // one that converts between our Int "minutes since midnight" and a Date.
-    private var pickedTimeBinding: Binding<Date> {
+    /// A binding to the currently selected commute, so the cards edit it in place;
+    /// writes flow back into the store, which persists them.
+    private var selected: Binding<Commute> {
         Binding(
-            get: {
-                // Snap on the way out too: a value stored by an older build (or
-                // restored from @AppStorage) may not sit on a step boundary, and
-                // the wheel can't display a position it has no row for.
-                let snapped = TimeStep.snap(pickedMinutes)
-                // Build a Date for today at the stored hour/minute, interpreted in
-                // Caltrain's timezone to match how `minutes(from:)` reads it back.
-                // The call returns Date?; `?? Date()` falls back to now if it's nil.
-                return CaltrainClock.calendar.date(bySettingHour: snapped / 60,
-                                                   minute: snapped % 60, second: 0, of: Date()) ?? Date()
-            },
-            // $0 = the new Date the picker wrote. We snap here rather than trust
-            // the UIDatePicker appearance proxy — it's a global default that a
-            // future iOS could stop honoring, and this keeps the stored value
-            // correct either way.
-            set: { pickedMinutes = TimeStep.snap(TimeFmt.minutes(from: $0)) }
+            get: { tabs.commutes.first { $0.id == tabs.selectedID } ?? tabs.commutes[0] },
+            set: { newValue in
+                if let i = tabs.commutes.firstIndex(where: { $0.id == newValue.id }) {
+                    tabs.commutes[i] = newValue
+                }
+            }
         )
     }
-    // Re-runs the search whenever any input it reads (origin, dest, baseMin,
-    // window) changes — because those are @State/@AppStorage, SwiftUI knows to
-    // recompute `trips` and rebuild the views that use it.
-    private var trips: [Trip] {
-        finder.find(origin: origin, dest: dest, nowMin: baseMin,
-                    windowMin: Int(window), service: service)
-    }
 
-    /// True when the chosen route can't work on this timetable at all — as
-    /// opposed to simply having no departure in the look-ahead window. The
-    /// Gilroy branch (Blossom Hill, Gilroy, …) is weekday-only, so this is
-    /// reachable with the app's own default route.
-    private var unservedOnThisDay: [String] {
-        let served = Set(store.stations(for: service))
-        return [origin, dest].filter { !served.contains($0) }
+    /// Service binding that also records a manual override, so the ticker stops
+    /// auto-following the calendar once the rider picks a day themselves.
+    private var serviceBinding: Binding<ServiceDay> {
+        Binding(get: { service }, set: { service = $0; userChoseService = true })
     }
 
     /// When the schedule was last downloaded, or a note that the built-in copy
@@ -158,51 +233,40 @@ struct ContentView: View {
 
     // `body` describes the whole screen. It's recomputed on every state change.
     var body: some View {
-        // NavigationStack provides the title bar and lets us present sheets/pushes.
         NavigationStack {
-            // ScrollView makes its content scrollable when it overflows.
-            ScrollView {
-                // VStack = vertical stack (children top-to-bottom). HStack/ZStack
-                // are the horizontal/overlay equivalents. `spacing:` sets the gap.
-                // Inside a stack's `{ }` you just list child views — this is a
-                // "view builder", a special closure where each line is a subview.
-                VStack(spacing: 16) {
-                    routeCard
-                    serviceCard
-                    departCard
-                    windowCard
-                    resultsSection
-                    linksCard
-                    scheduleFooter
+            // The tab strip sits above a scroll view of the selected commute.
+            VStack(spacing: 0) {
+                CommuteTabBar(tabs: tabs,
+                              onAdd: { startAdd() },
+                              onRename: { startRename($0) })
+                ScrollView {
+                    VStack(spacing: 16) {
+                        // The cards edit a binding to the selected commute. `.id`
+                        // ties this subtree to the selected tab, so switching tabs
+                        // gives fresh view state (closed sheet, collapsed cards)
+                        // instead of carrying the previous tab's over.
+                        CommuteCards(commute: selected, service: serviceBinding, nowMin: nowMin)
+                            .id(tabs.selectedID)
+                        scheduleFooter
+                    }
+                    .padding()
                 }
-                .padding()   // a "modifier": returns a new view wrapping this one
-                             // with padding. Modifiers chain, applying outward.
+                // Pull down to fetch the latest schedule (touch only; the Mac uses
+                // the toolbar button below).
+                .refreshable { await store.reload() }
             }
             .background(Color.groupedBackground)
-            // Pull down anywhere on the list to fetch the latest schedule.
-            // (Touch only — on the Mac the toolbar button below is the way in.)
-            .refreshable { await store.reload() }
             .inlineNavigationBar()
             // A visible refresh control too, for discoverability.
             .toolbar {
                 ToolbarItem(placement: .primaryAction) { refreshButton }
             }
-            // `.sheet(item:)` presents a modal when `picking` becomes non-nil.
-            // `$picking` passes a *Binding* (the `$` projects the wrapped value's
-            // binding) so the sheet can set it back to nil on dismiss. The closure
-            // receives the unwrapped value as `field`.
-            .sheet(item: $picking) { field in
-                StationPicker(
-                    title: field == .origin ? "From" : "To",
-                    // Only offer stations with service on the chosen timetable, so
-                    // the picker never lists a station that can't return a result
-                    // (e.g. the weekday-only Gilroy branch while on Weekend).
-                    stations: store.stations(for: service),
-                    selected: field == .origin ? origin : dest
-                ) { chosen in   // trailing closure = the onPick callback
-                    if field == .origin { origin = chosen } else { dest = chosen }
-                    picking = nil
-                }
+            // One alert serves both naming actions; `nameMode` picks the title and
+            // what Save does.
+            .alert(nameMode == .add ? "New tab" : "Rename tab", isPresented: $showNameAlert) {
+                TextField("Tab name", text: $draftName)
+                Button("Cancel", role: .cancel) {}
+                Button("Save") { commitName() }
             }
         }
         // Subscribe to the ticker; each tick updates nowMin, refreshing countdowns,
@@ -217,66 +281,192 @@ struct ContentView: View {
         .onAppear { nowMin = TimeFmt.nowMinutes() }                 // runs when the view appears
     }
 
+    // MARK: tab naming
+
+    private func startAdd() {
+        nameMode = .add
+        draftName = ""
+        showNameAlert = true
+    }
+    private func startRename(_ id: UUID) {
+        nameMode = .rename(id)
+        draftName = tabs.commutes.first { $0.id == id }?.name ?? ""
+        showNameAlert = true
+    }
+    private func commitName() {
+        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch nameMode {
+        case .add:
+            tabs.addTab(named: trimmed.isEmpty ? "Commute \(tabs.commutes.count + 1)" : trimmed)
+        case .rename(let id):
+            if !trimmed.isEmpty { tabs.rename(id, to: trimmed) }
+        }
+    }
+
+}
+
+// MARK: - Tab bar
+
+/// The horizontal strip of commute tabs plus a "+" to add one. Tapping a tab
+/// selects it; a context menu (long-press on iOS, right-click on Mac) renames or
+/// deletes. `@ObservedObject` watches the shared store so the strip re-renders as
+/// tabs change.
+struct CommuteTabBar: View {
+    @ObservedObject var tabs: CommuteStore
+    let onAdd: () -> Void
+    let onRename: (UUID) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(tabs.commutes) { commute in
+                    let isSelected = commute.id == tabs.selectedID
+                    Button {
+                        tabs.selectedID = commute.id
+                    } label: {
+                        Text(commute.name)
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .padding(.horizontal, 14).padding(.vertical, 7)
+                            .background(isSelected ? Color.accentColor : Color.cardBackground,
+                                        in: Capsule())
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button { onRename(commute.id) } label: { Label("Rename", systemImage: "pencil") }
+                        Button(role: .destructive) { tabs.delete(commute.id) } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                        // Can't delete the last remaining tab.
+                        .disabled(tabs.commutes.count == 1)
+                    }
+                }
+                Button(action: onAdd) {
+                    Image(systemName: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Color.cardBackground, in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Add tab")
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+        }
+        .background(Color.groupedBackground)
+    }
+}
+
+// MARK: - Commute cards (one tab's search UI)
+
+/// The search UI for a single commute. It edits a `Binding<Commute>` (so changes
+/// persist via the store) and reads the shared `service`/`nowMin`. This is the
+/// old single-screen ContentView, now parameterized per tab.
+struct CommuteCards: View {
+    @EnvironmentObject var store: ScheduleStore
+    @Binding var commute: Commute
+    @Binding var service: ServiceDay
+    let nowMin: Int
+
+    // `picking` is this tab's open station-picker sheet, if any. View-local, so
+    // it resets when the tab changes (the parent re-creates this view by id).
+    @State private var picking: StationField?
+    enum StationField: Int, Identifiable { case origin, destination; var id: Int { rawValue } }
+
+    // Fresh finder each access; cheap (just wraps the store).
+    private var finder: TripFinder { TripFinder(store: store) }
+    /// minute-of-day the search starts from
+    private var baseMin: Int { commute.departMode == .now ? nowMin : commute.pickedMinutes }
+
+    /// Bridges this tab's stored minutes-of-day to the DatePicker's Date binding,
+    /// snapping to the 15-minute step and interpreting in Caltrain's timezone.
+    private var pickedTimeBinding: Binding<Date> {
+        Binding(
+            get: {
+                let snapped = TimeStep.snap(commute.pickedMinutes)
+                return CaltrainClock.calendar.date(bySettingHour: snapped / 60,
+                                                   minute: snapped % 60, second: 0, of: Date()) ?? Date()
+            },
+            set: { commute.pickedMinutes = TimeStep.snap(TimeFmt.minutes(from: $0)) }
+        )
+    }
+
+    private var trips: [Trip] {
+        finder.find(origin: commute.origin, dest: commute.dest, nowMin: baseMin,
+                    windowMin: Int(commute.window), service: service)
+    }
+
+    /// Stations in this route that have no service on the chosen timetable (the
+    /// Gilroy branch is weekday-only), so we can explain an empty result.
+    private var unservedOnThisDay: [String] {
+        let served = Set(store.stations(for: service))
+        return [commute.origin, commute.dest].filter { !served.contains($0) }
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            routeCard
+            serviceCard
+            departCard
+            windowCard
+            resultsSection
+            linksCard
+        }
+        // Station picker, scoped to this tab's `picking` state.
+        .sheet(item: $picking) { field in
+            StationPicker(
+                title: field == .origin ? "From" : "To",
+                stations: store.stations(for: service),
+                selected: field == .origin ? commute.origin : commute.dest
+            ) { chosen in
+                if field == .origin { commute.origin = chosen } else { commute.dest = chosen }
+                picking = nil
+            }
+        }
+    }
+
     // MARK: route selector
 
-    // Breaking `body` into smaller computed view properties keeps it readable.
-    // Each returns `some View`. They're not cached — recomputed when used.
     private var routeCard: some View {
         HStack(spacing: 12) {
-            // Calls the helper below. The trailing `{ picking = .origin }` is the
-            // button's action closure.
-            stationButton(label: "From", value: origin) { picking = .origin }
+            stationButton(label: "From", value: commute.origin) { picking = .origin }
             Button {
-                // swap origin and dest via a temporary
-                let o = origin; origin = dest; dest = o
+                let o = commute.origin; commute.origin = commute.dest; commute.dest = o
             } label: {
-                // SF Symbols: Apple's built-in icon set, referenced by name.
                 Image(systemName: "arrow.left.arrow.right")
                     .font(.headline)
                     .frame(width: 40, height: 40)
                     .background(Color.accentColor.opacity(0.15), in: Circle())
             }
-            .accessibilityLabel("Swap start and destination")  // for VoiceOver
-            stationButton(label: "To", value: dest) { picking = .destination }
+            .accessibilityLabel("Swap start and destination")
+            stationButton(label: "To", value: commute.dest) { picking = .destination }
         }
         .padding()
         .background(Color.cardBackground, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    // A function that returns a view. `@escaping () -> Void` is the action: a
-    // closure taking no args, returning nothing (like std::function<void()>).
-    // "@escaping" means the closure is stored and called later (after this
-    // function returns), so Swift needs to know it outlives the call.
     private func stationButton(label: String, value: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(label).font(.caption).foregroundStyle(.secondary)
                 Text(value).font(.headline).foregroundStyle(.primary)
                     .lineLimit(2).multilineTextAlignment(.leading)
-                    // fixedSize(vertical) lets the text grow tall enough to wrap
-                    // instead of being truncated.
                     .fixedSize(horizontal: false, vertical: true)
             }
-            // `maxWidth: .infinity` makes each button expand to share the row width.
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
-
-    // MARK: departure time
 
     // MARK: service day
 
     private var serviceCard: some View {
         HStack(spacing: 10) {
             Text("Service").font(.subheadline.weight(.medium))
-            // Custom binding so a manual pick sets `userChoseService`, which stops
-            // the ticker from auto-following the date over the top of their choice.
-            Picker("Service", selection: Binding(
-                get: { service },
-                set: { service = $0; userChoseService = true }
-            )) {
-                // Build one segment per case instead of listing them by hand, so
-                // adding a mode later (holiday service) needs no change here.
+            // `$service` is the shared binding from the root view; writing it there
+            // records the manual override that stops the ticker auto-following.
+            Picker("Service", selection: $service) {
                 ForEach(ServiceDay.allCases) { day in
                     Text(day.label).tag(day)
                 }
@@ -290,26 +480,24 @@ struct ContentView: View {
         .background(Color.cardBackground, in: RoundedRectangle(cornerRadius: 16))
     }
 
+    // MARK: departure time
+
     private var departCard: some View {
         HStack(spacing: 10) {
             Text("Depart").font(.subheadline.weight(.medium))
-            // A Picker bound to `departMode`. `$departMode` is the two-way binding.
-            // Each option's `.tag(...)` is the value selected when that row is chosen.
-            Picker("Depart", selection: $departMode) {
+            Picker("Depart", selection: $commute.departMode) {
                 Text("Now").tag(DepartMode.now)
                 Text("At time").tag(DepartMode.at)
             }
-            .pickerStyle(.segmented)   // render as a segmented control
-            .labelsHidden()            // see serviceCard: macOS would draw the title
-            .fixedSize()               // size to content rather than stretching
-            // Conditional view: the DatePicker only exists when mode is `.at`.
-            // `if` inside a view builder includes/excludes subtrees.
-            if departMode == .at {
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            if commute.departMode == .at {
                 DatePicker("Departure time", selection: pickedTimeBinding,
                            displayedComponents: .hourAndMinute)
                     .labelsHidden()
             }
-            Spacer(minLength: 0)   // pushes everything to the left
+            Spacer(minLength: 0)
         }
         .padding()
         .background(Color.cardBackground, in: RoundedRectangle(cornerRadius: 16))
@@ -321,17 +509,14 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Look ahead").font(.subheadline.weight(.medium))
-                Spacer()   // flexible gap, pushing the label to the trailing edge
-                // Chained ternary chooses the label text for negative/zero/positive.
-                Text(window == 0 ? "now"
-                     : window > 0 ? "next \(Int(window)) min"
-                     : "last \(Int(-window)) min")
-                    .font(.subheadline.monospacedDigit())  // digits don't shift width
+                Spacer()
+                Text(commute.window == 0 ? "now"
+                     : commute.window > 0 ? "next \(Int(commute.window)) min"
+                     : "last \(Int(-commute.window)) min")
+                    .font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            // Slider bound to `window`. `in:` is the range; `step:` the increment.
-            // Editing the slider writes `window`, which re-runs `trips`.
-            Slider(value: $window, in: -90...90, step: 5)
+            Slider(value: $commute.window, in: -90...90, step: 5)
         }
         .padding()
         .background(Color.cardBackground, in: RoundedRectangle(cornerRadius: 16))
@@ -339,28 +524,17 @@ struct ContentView: View {
 
     // MARK: results
 
-    // `@ViewBuilder` lets this property contain branching (if/else) that each
-    // returns a *different* view type. Without it, a computed `some View` would
-    // have to return one concrete type. The builder wraps the branches for you.
     @ViewBuilder private var resultsSection: some View {
         if trips.isEmpty {
             emptyState
         } else {
-            // `let` bindings are allowed inside a ViewBuilder. `.map` transforms
-            // each trip into its duration; `.min()`/`.max()` return Optionals
-            // (empty array → nil), so `?? 0` provides a fallback.
             let durations = trips.map { finder.minutesUntil($0.arriveMin, from: $0.departMin) }
             let fastest = durations.min() ?? 0
             let slowest = durations.max() ?? 0
             VStack(spacing: 12) {
-                // `ForEach` builds one view per element. It needs each element to
-                // be Identifiable (Trip has an `id`) so SwiftUI can track rows.
-                // This is a SwiftUI view, distinct from the plain `for` loop.
                 ForEach(trips) { trip in
-                    // Pass fastest/slowest so each card can color itself relative
-                    // to the whole set.
-                    TripCard(trip: trip, nowMin: baseMin, showCountdown: departMode == .now,
-                             finder: finder, origin: origin, dest: dest,
+                    TripCard(trip: trip, nowMin: baseMin, showCountdown: commute.departMode == .now,
+                             finder: finder, origin: commute.origin, dest: commute.dest,
                              fastestMin: fastest, slowestMin: slowest)
                 }
             }
@@ -370,11 +544,7 @@ struct ContentView: View {
     @ViewBuilder private var emptyState: some View {
         VStack(spacing: 8) {
             Image(systemName: "tram").font(.largeTitle).foregroundStyle(.secondary)
-            // Distinguish "nothing in this window" from "this station has no
-            // service at all today" — widening the window can't fix the latter,
-            // so suggesting it would send the rider in circles.
             if !unservedOnThisDay.isEmpty {
-                // ListFormatter-free join: at most two stations, so this reads fine.
                 let names = unservedOnThisDay.joined(separator: " and ")
                 Text("\(names) has no \(service.label.lowercased()) service")
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -383,8 +553,7 @@ struct ContentView: View {
                     .font(.caption).foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)
             } else {
-                // String interpolation pulls live values into the message.
-                Text("No trains from \(origin) to \(dest) in the next \(Int(window)) min")
+                Text("No trains from \(commute.origin) to \(commute.dest) in the next \(Int(commute.window)) min")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 Text("Try widening the time window or swapping stations.")
@@ -398,7 +567,6 @@ struct ContentView: View {
 
     // MARK: caltrain.com links
 
-    // Two buttons that open caltrain.com in the browser.
     private var linksCard: some View {
         HStack(spacing: 12) {
             linkButton(title: "Schedules",
@@ -410,10 +578,6 @@ struct ContentView: View {
         }
     }
 
-    // `Link` is a built-in view that opens a URL in the default browser when
-    // tapped — no manual UIApplication.open needed. `URL(string:)` returns an
-    // Optional (the string could be malformed); we force-unwrap with `!` because
-    // these literals are known-good. The trailing closure is the button's label.
     private func linkButton(title: String, systemImage: String, url: String) -> some View {
         Link(destination: URL(string: url)!) {
             HStack(spacing: 8) {
@@ -421,24 +585,15 @@ struct ContentView: View {
                 Text(title).font(.subheadline.weight(.semibold))
                     .lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 4)
-                // small "opens externally" hint icon
                 Image(systemName: "arrow.up.right")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding()
-            .frame(maxWidth: .infinity)   // each button shares the row width evenly
+            .frame(maxWidth: .infinity)
             .background(Color.cardBackground, in: RoundedRectangle(cornerRadius: 16))
         }
-        .tint(.primary)   // use normal text color instead of the default link blue
+        .tint(.primary)
     }
-
-    // Nested enums, scoped to ContentView. `: Int` gives raw integer values;
-    // `Identifiable` requires `id`, which we derive from `rawValue`. This enum is
-    // what `picking` holds to remember which field's picker to show.
-    enum StationField: Int, Identifiable { case origin, destination; var id: Int { rawValue } }
-    // `: String` makes each case's raw value its own name ("now"/"at"), which is
-    // what @AppStorage persists.
-    enum DepartMode: String { case now, at }
 }
 
 // MARK: - Trip card
