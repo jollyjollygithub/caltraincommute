@@ -29,7 +29,7 @@ struct Commute: Identifiable, Codable, Equatable {
     var pickedMinutes: Int
 
     /// The app's original single-commute defaults, for a brand-new install.
-    static let fallback = Commute(name: "Commute", origin: "Blossom Hill",
+    static let fallback = Commute(name: "AM", origin: "Blossom Hill",
                                   dest: "Sunnyvale", window: 45,
                                   departMode: .now, pickedMinutes: 8 * 60)
 }
@@ -48,19 +48,23 @@ final class CommuteStore: ObservableObject {
 
     private static let listKey = "commutes.v1"
     private static let selectionKey = "commutes.selectedID"
+    private static let migratedAMPMKey = "commutes.migratedToAMPM"
 
     // Compute both into locals first: Swift forbids touching `self` (e.g. reading
     // `commutes`) until every stored property is initialized. `didSet` also does
-    // not fire during init, so no redundant save happens here.
+    // not fire during init, so the only write-back is the explicit one at the
+    // end, when a migration actually changed something.
     init() {
         let defaults = UserDefaults.standard
         let loaded: [Commute]
+        let needsSave: Bool
         if let data = defaults.data(forKey: Self.listKey),
            let saved = try? JSONDecoder().decode([Commute].self, from: data),
            !saved.isEmpty {
-            loaded = saved
+            (loaded, needsSave) = Self.migratedToAMPM(saved, defaults)
         } else {
-            loaded = [Self.seedFirstTab(defaults)]
+            loaded = Self.seedTabs(defaults)
+            needsSave = true
         }
         let selection: UUID
         if let raw = defaults.string(forKey: Self.selectionKey),
@@ -72,22 +76,63 @@ final class CommuteStore: ObservableObject {
         }
         self.commutes = loaded
         self.selectedID = selection
+        // `didSet` doesn't fire during init, so a seed or migration has to
+        // persist itself here or it would be redone on every launch — and the
+        // migrated name would appear to "not stick".
+        if needsSave { save() }
     }
 
-    /// The first tab carries over the user's previous single-commute settings
-    /// (the old `@AppStorage` keys) so nothing is lost on upgrade; a fresh
-    /// install falls back to the app defaults. Each field falls back on its own:
+    /// Brings an install made before the AM/PM default up to it: renames the
+    /// original lone "Commute" tab to "AM", and gives it the matching "PM" tab.
+    /// Changing the seed below only reaches brand-new installs — an existing
+    /// one has its tab list sitting in `commutes.v1` and would keep showing a
+    /// single "Commute" forever. The flag makes this run exactly once, so a
+    /// rider who deletes the PM tab (or renames one back) keeps their choice.
+    /// Returns the list plus whether anything changed.
+    private static func migratedToAMPM(_ saved: [Commute],
+                                       _ d: UserDefaults) -> ([Commute], Bool) {
+        guard !d.bool(forKey: migratedAMPMKey) else { return (saved, false) }
+        d.set(true, forKey: migratedAMPMKey)
+        var tabs = saved
+        var changed = false
+        if tabs[0].name == "Commute" {
+            tabs[0].name = "AM"
+            changed = true
+        }
+        // Only for someone still on a single tab. Anyone who already built
+        // their own set of tabs gets left alone.
+        if tabs.count == 1 {
+            tabs.append(eveningCounterpart(of: tabs[0]))
+            changed = true
+        }
+        return (tabs, changed)
+    }
+
+    /// The ride home for a given morning commute: the same route reversed, with
+    /// the "At time" picker pre-set to 5 PM for planning the evening ahead.
+    /// Departure stays on "Now", which is what you want when you open the app
+    /// standing on the platform.
+    private static func eveningCounterpart(of morning: Commute) -> Commute {
+        Commute(name: "PM", origin: morning.dest, dest: morning.origin,
+                window: morning.window, departMode: .now, pickedMinutes: 17 * 60)
+    }
+
+    /// The starting pair of tabs: a morning commute and its evening reverse.
+    /// The AM tab carries over the user's previous single-commute settings (the
+    /// old `@AppStorage` keys) so nothing is lost on upgrade; a fresh install
+    /// falls back to the app defaults. Each field falls back on its own:
     /// `@AppStorage` only wrote a key once the rider changed that setting, so any
     /// one of them can be missing while the others hold real choices.
-    private static func seedFirstTab(_ d: UserDefaults) -> Commute {
-        Commute(
-            name: "Commute",
+    private static func seedTabs(_ d: UserDefaults) -> [Commute] {
+        let morning = Commute(
+            name: "AM",
             origin: d.string(forKey: "originStation") ?? Commute.fallback.origin,
             dest:   d.string(forKey: "destStation")   ?? Commute.fallback.dest,
             window: d.object(forKey: "lookAheadMinutes") as? Double ?? Commute.fallback.window,
             departMode: DepartMode(rawValue: d.string(forKey: "departMode") ?? "now") ?? .now,
             pickedMinutes: d.object(forKey: "pickedMinutes") as? Int ?? Commute.fallback.pickedMinutes
         )
+        return [morning, eveningCounterpart(of: morning)]
     }
 
     private func save() {
@@ -516,7 +561,8 @@ struct CommuteCards: View {
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            Slider(value: $commute.window, in: -90...90, step: 5)
+            // Two hours either way: negative looks back, positive looks ahead.
+            Slider(value: $commute.window, in: -120...120, step: 5)
         }
         .padding()
         .background(Color.cardBackground, in: RoundedRectangle(cornerRadius: 16))
@@ -553,7 +599,10 @@ struct CommuteCards: View {
                     .font(.caption).foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)
             } else {
-                Text("No trains from \(commute.origin) to \(commute.dest) in the next \(Int(commute.window)) min")
+                let span = Int(commute.window)
+                Text(span < 0
+                     ? "No trains from \(commute.origin) to \(commute.dest) in the last \(-span) min"
+                     : "No trains from \(commute.origin) to \(commute.dest) in the next \(span) min")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                 Text("Try widening the time window or swapping stations.")
