@@ -65,7 +65,7 @@ entirely on how the app was signed:
 | Signing | What the recipient gets |
 | --- | --- |
 | **Developer ID + notarized** | Double-click works. No warnings. |
-| **ad-hoc** (the current default) | *"Apple cannot check it for malicious software."* They must right-click → **Open** once; macOS remembers the choice. |
+| **ad-hoc** (the fallback) | *"Apple cannot check it for malicious software."* They must right-click → **Open** once; macOS remembers the choice. |
 
 The script picks the best identity installed and says which one it used. With
 no **Developer ID Application** certificate on the machine it falls back to
@@ -74,19 +74,27 @@ a provisioning profile tied to specific registered Macs and so travels worse
 than an ad-hoc signature.
 
 To get the friction-free version you need a paid Apple Developer Program
-membership and a Developer ID Application certificate. Once that's installed,
-store a notarytool credential one time:
+membership and a Developer ID Application certificate, plus credentials Apple's
+notary service accepts. Pass an App Store Connect API key:
 
 ```sh
-xcrun notarytool store-credentials caltrain-notary \
-  --apple-id you@example.com --team-id A7SGPP54UA --password <app-specific-password>
+NOTARY_KEY_PATH=~/path/AuthKey_XXXXXXXXXX.p8 \
+NOTARY_KEY_ID=XXXXXXXXXX \
+NOTARY_ISSUER_ID=<issuer-uuid> \
+  ./build_dmg.sh --notarize
 ```
 
-then build with:
+or, if you'd rather store the credential in the keychain once with
+`xcrun notarytool store-credentials`, name the profile instead:
 
 ```sh
-./build_dmg.sh --notarize
+NOTARY_PROFILE=some-profile ./build_dmg.sh --notarize
 ```
+
+The script keeps no default key id or issuer id, because this repository is
+public and those are account identifiers; it resolves and validates whichever
+credentials you pass *before* starting the build, so a typo fails in a second
+rather than after a few minutes of compiling.
 
 which signs, submits to Apple, waits for the verdict, and staples the ticket to
 the DMG so it validates without a network round trip. The script refuses

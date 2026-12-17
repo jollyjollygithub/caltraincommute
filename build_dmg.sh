@@ -38,10 +38,23 @@ BUILD_DIR="build/dmg"
 DIST_DIR="dist"
 
 NOTARIZE=0
-# A notarytool keychain profile, created once with:
-#   xcrun notarytool store-credentials caltrain-notary \
-#     --apple-id you@example.com --team-id A7SGPP54UA --password <app-specific-password>
-NOTARY_PROFILE="${NOTARY_PROFILE:-caltrain-notary}"
+
+# Notarization credentials. Deliberately no defaults: this repo is public, and
+# a key id / issuer id baked in here would publish App Store Connect account
+# identifiers. Pass them in the environment instead.
+#
+# Preferred — an App Store Connect API key (.p8):
+#   NOTARY_KEY_PATH=~/path/AuthKey_XXXXXXXXXX.p8 \
+#   NOTARY_KEY_ID=XXXXXXXXXX \
+#   NOTARY_ISSUER_ID=<issuer-uuid> ./build_dmg.sh --notarize
+#
+# Or a notarytool keychain profile stored once with `notarytool
+# store-credentials`:
+#   NOTARY_PROFILE=some-profile ./build_dmg.sh --notarize
+NOTARY_KEY_PATH="${NOTARY_KEY_PATH:-}"
+NOTARY_KEY_ID="${NOTARY_KEY_ID:-}"
+NOTARY_ISSUER_ID="${NOTARY_ISSUER_ID:-}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 
 for arg in "$@"; do
     case "$arg" in
@@ -76,7 +89,51 @@ else
     fi
 fi
 
+# ── Resolve notarization credentials before spending time on a build ─────────
+NOTARY_AUTH=()
+if [ "$NOTARIZE" = 1 ]; then
+    if [ -n "$NOTARY_KEY_PATH" ] || [ -n "$NOTARY_KEY_ID" ] || [ -n "$NOTARY_ISSUER_ID" ]; then
+        # Partial credentials are a typo, not a fallback — say so rather than
+        # silently trying the keychain profile instead.
+        if [ -z "$NOTARY_KEY_PATH" ] || [ -z "$NOTARY_KEY_ID" ] || [ -z "$NOTARY_ISSUER_ID" ]; then
+            echo "error: API key notarization needs all three of NOTARY_KEY_PATH," >&2
+            echo "       NOTARY_KEY_ID and NOTARY_ISSUER_ID." >&2
+            exit 1
+        fi
+        [ -f "$NOTARY_KEY_PATH" ] || { echo "error: no key file at $NOTARY_KEY_PATH" >&2; exit 1; }
+        NOTARY_AUTH=(--key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
+        echo "notarizing with App Store Connect API key $NOTARY_KEY_ID"
+    elif [ -n "$NOTARY_PROFILE" ]; then
+        NOTARY_AUTH=(--keychain-profile "$NOTARY_PROFILE")
+        echo "notarizing with keychain profile $NOTARY_PROFILE"
+    else
+        echo "error: --notarize needs credentials. Set NOTARY_KEY_PATH," >&2
+        echo "       NOTARY_KEY_ID and NOTARY_ISSUER_ID, or NOTARY_PROFILE." >&2
+        echo "       See the comments at the top of this script." >&2
+        exit 1
+    fi
+fi
+
 # ── Build ────────────────────────────────────────────────────────────────────
+# Apple's notary service rejects two things that an ordinary `xcodebuild build`
+# produces by default, and the rejection only arrives minutes later:
+#   * the debug `com.apple.security.get-task-allow` entitlement, injected
+#     automatically unless CODE_SIGN_INJECT_BASE_ENTITLEMENTS is turned off;
+#   * a signature with no secure timestamp, since the default is --timestamp=none.
+# Both only apply to a real distribution signature — an ad-hoc signature can't
+# carry an Apple timestamp at all — so they're added only in that case.
+SIGN_SETTINGS=(
+    CODE_SIGN_STYLE=Manual
+    CODE_SIGN_IDENTITY="$SIGN_ID"
+    PROVISIONING_PROFILE_SPECIFIER=""
+)
+if [ "$SIGNED_FOR_DISTRIBUTION" = 1 ]; then
+    SIGN_SETTINGS+=(
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO
+        OTHER_CODE_SIGN_FLAGS=--timestamp
+    )
+fi
+
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"          # also gives the log below somewhere to land
 LOG="$BUILD_DIR/xcodebuild.log"
@@ -89,9 +146,7 @@ xcodebuild \
     -project "$PROJECT" -scheme "$SCHEME" \
     -configuration Release -destination 'platform=macOS' \
     -derivedDataPath "$BUILD_DIR" \
-    CODE_SIGN_STYLE=Manual \
-    CODE_SIGN_IDENTITY="$SIGN_ID" \
-    PROVISIONING_PROFILE_SPECIFIER="" \
+    "${SIGN_SETTINGS[@]}" \
     ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
     build > "$LOG" 2>&1 \
   || { echo "build failed — see $LOG" >&2; tail -20 "$LOG" >&2; exit 1; }
@@ -159,7 +214,19 @@ fi
 # ── Notarize ─────────────────────────────────────────────────────────────────
 if [ "$NOTARIZE" = 1 ]; then
     echo "submitting to Apple (this usually takes a few minutes)…"
-    xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    # `notarytool submit --wait` can exit 0 while reporting a rejected verdict,
+    # so the verdict is checked rather than the exit status — otherwise the run
+    # marches on to stapling and only fails there, with a confusing error.
+    NOTARY_OUT="$BUILD_DIR/notarytool.log"
+    xcrun notarytool submit "$DMG" "${NOTARY_AUTH[@]}" --wait 2>&1 | tee "$NOTARY_OUT"
+    if ! grep -q 'status: Accepted' "$NOTARY_OUT"; then
+        SUBMISSION=$(sed -n 's/^ *id: \([0-9a-f-]*\)$/\1/p' "$NOTARY_OUT" | head -1)
+        echo >&2
+        echo "error: Apple did not accept the build. Ask why with:" >&2
+        echo "  xcrun notarytool log $SUBMISSION --key \"\$NOTARY_KEY_PATH\" \\" >&2
+        echo "    --key-id \"\$NOTARY_KEY_ID\" --issuer \"\$NOTARY_ISSUER_ID\"" >&2
+        exit 1
+    fi
     # Stapling attaches the ticket so the DMG validates without a network round
     # trip on the recipient's Mac.
     xcrun stapler staple "$DMG"
